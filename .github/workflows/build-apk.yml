@@ -245,7 +245,7 @@ jobs:
           LOCK_PY
 
       # "Hey Thonix": a listener on the phone itself that opens the assistant by voice.
-      - name: Add the wake word listener
+      - name: Add the wake word and talk mode
         run: |
           set -euo pipefail
           mkdir -p app/libs app/src/main/assets/kws wake-download
@@ -264,7 +264,7 @@ jobs:
           cp "$M/tokens.txt" app/src/main/assets/kws/tokens.txt
           rm -rf wake-download
           python3 - <<'WAKE_PY'
-          """Adds the "Hey Thonix" wake word listener and its status screen to the app's code before it is built.
+          """Adds the "Hey Thonix" wake word listener, its status screen and talk mode to the app's code before it is built.
 
           Runs on GitHub during the build, after the engine library and its voice model have
           been downloaded and checked. Every change to existing code is verified: if the app's
@@ -353,6 +353,9 @@ jobs:
 
               /** The fewest and most word pieces a heard phrase may have to be saved as the wake word. */
               private val TEACHABLE = 4..12
+
+              /** Time for the assistant's voice input to open the microphone after a wake. */
+              const val AFTER_WAKE_MS = 4_000L
 
               /** How long the listener stays off the microphone after the app's own voice input ends. */
               private const val AFTER_VOICE_MS = 1_200L
@@ -759,7 +762,7 @@ jobs:
                                   } else {
                                       // Off the microphone before the assistant's own voice input opens it.
                                       recorder = close(recorder)
-                                      WakeWord.hold(AFTER_WAKE_MS)
+                                      WakeWord.hold(WakeWord.AFTER_WAKE_MS)
                                       main.post { woken() }
                                   }
                               }
@@ -1030,8 +1033,6 @@ jobs:
                   /** Seconds of quiet after speech before the status screen treats a saying as finished. */
                   private const val SAID_PAUSE_S = 0.8f
 
-                  /** Time for the assistant's voice input to open the microphone after a wake. */
-                  private const val AFTER_WAKE_MS = 4_000L
                   private const val BUZZ_MS = 40L
               }
           }
@@ -1095,6 +1096,8 @@ jobs:
               private lateinit var teachNote: TextView
               private lateinit var voices: TextView
               private lateinit var forget: Button
+              private lateinit var talk: Button
+              private lateinit var speed: TextView
               private lateinit var levelName: TextView
               private lateinit var levelBar: SeekBar
 
@@ -1140,6 +1143,17 @@ jobs:
                       teachNote.text = "Forgotten. Only the built-in spellings are used now."
                       refresh()
                   }
+
+                  heading(column, "Talk mode")
+                  text(column, 15f).text = "After \"Hey Thonix\", it reads each answer aloud and then listens again by itself. " +
+                      "Say \"that's all\" or \"goodbye\" to end, or just stay quiet. Say \"Hey Thonix\" to cut an answer short."
+                  talk = button(column, "") {
+                      TalkMode.setEnabled(this, !TalkMode.enabled(this))
+                      refresh()
+                  }
+
+                  heading(column, "Speed of the last task")
+                  speed = text(column, 13f)
 
                   heading(column, "Sensitivity")
                   levelName = text(column, 15f)
@@ -1230,6 +1244,8 @@ jobs:
                       else -> "Heard: $count  (last ${(SystemClock.elapsedRealtime() - WakeWord.heardAt) / 1000} s ago)"
                   }
                   showLevel()
+                  speed.text = SpeedLog.report() ?: "No task has run since Thonix last started."
+                  talk.text = if (TalkMode.enabled(this)) "Talk mode is on. Tap to turn off" else "Talk mode is off. Tap to turn on"
 
                   val said = WakeWord.lastHeard
                   itHeard.text = if (said.isEmpty()) "It heard: nothing yet" else "It heard: ${WakeWord.readable(said)}"
@@ -1329,6 +1345,255 @@ jobs:
                   }
                   tile.updateTile()
               }
+          }
+          '''
+
+          TALKMODE = r'''package com.phoneuse.wake
+
+          import android.content.Context
+          import android.os.Bundle
+          import android.os.Handler
+          import android.os.Looper
+          import android.os.SystemClock
+          import android.util.Log
+          import com.phoneuse.app.AppGraph
+          import com.phoneuse.app.ReadAloud
+          import com.phoneuse.assist.PhoneUseVoiceService
+
+          /**
+           * Talk mode: a spoken back-and-forth. "Hey Thonix" starts it; after each answer is read aloud the assistant
+           * listens again by itself, in the same conversation, until the owner says they are done or says nothing.
+           *
+           * It adds no new way to hear or speak. Each turn is the app's own voice input, its own run and its own
+           * read-aloud; this object only joins the end of one turn to the start of the next, and decides when to stop.
+           * Saying "Hey Thonix" while an answer is being read cuts the answer short and listens.
+           */
+          object TalkMode {
+              private const val TAG = "TalkMode"
+
+              /** On a session's arguments when this object opened it for the next turn, not the wake word. */
+              private const val EXTRA_NEXT_TURN = "com.phoneuse.wake.TALK_NEXT_TURN"
+
+              private const val PREFS = "talk_mode"
+              private const val KEY_ENABLED = "enabled"
+
+              /** Added to the model's per-message context while talking, so answers are written to be heard. */
+              private const val SPOKEN_NOTE =
+                  "The user is talking to you by voice and your final reply will be read aloud to them. " +
+                      "Write the final reply to be heard: one to three short sentences in plain spoken words, " +
+                      "with no lists, headings, links, emoji or Markdown. " +
+                      "If you need something from the user, ask one short question. They will answer by voice."
+
+              /** Said in full, these end the conversation instead of being sent as a request. */
+              private val GOODBYES = setOf(
+                  "stop listening", "stop talking", "that's all", "thats all", "that is all", "that will be all",
+                  "that's it", "thats it", "nothing else", "no thanks", "no thank you", "never mind", "nevermind",
+                  "goodbye", "good bye", "bye", "bye bye", "i'm done", "im done", "i am done", "we're done", "we are done",
+                  "thanks that's all", "thank you that's all", "okay that's all", "ok that's all", "end conversation",
+              )
+
+              private const val POLL_MS = 150L
+
+              /** How long to wait for the reading of an answer to begin before listening anyway. */
+              private const val SPEECH_START_MS = 6_000L
+
+              /** The pause between the end of the reading and the microphone opening, so it does not hear the tail. */
+              private const val AFTER_SPEECH_MS = 350L
+
+              /** How long a run may take to let go after its answer, before the conversation is given up. */
+              private const val RUN_END_MS = 15_000L
+
+              private val main = Handler(Looper.getMainLooper())
+
+              /** True between the wake word and the end of the conversation. */
+              @Volatile
+              var active = false
+                  private set
+
+              /** Each listen and each ending takes a new number; a wait that finds a newer one stops. Main thread only. */
+              private var turn = 0
+
+              /** The conversation the turns go to, once the first run has made it. Main thread only. */
+              private var conversation: Long? = null
+
+              private fun prefs(context: Context) = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+
+              fun enabled(context: Context): Boolean = prefs(context).getBoolean(KEY_ENABLED, true)
+
+              fun setEnabled(context: Context, on: Boolean) {
+                  prefs(context).edit().putBoolean(KEY_ENABLED, on).apply()
+                  if (!on) end()
+              }
+
+              /**
+               * The assistant was opened by voice: by the wake word (the conversation starts, or an answer being read is
+               * cut short), or by this object for the next turn. Returns the conversation the voice input should go to,
+               * null for a new one. Main thread.
+               */
+              fun opened(context: Context, args: Bundle?): Long? {
+                  if (args?.getBoolean(EXTRA_NEXT_TURN) == true && active) return conversation
+                  // The wake word itself.
+                  ReadAloud.stop()
+                  turn++
+                  main.removeCallbacksAndMessages(null)
+                  if (!enabled(context)) {
+                      active = false
+                      conversation = null
+                      return null
+                  }
+                  if (!active) conversation = null
+                  active = true
+                  return conversation
+              }
+
+              /**
+               * What the voice input heard for the assistant. True when it should be sent as a request: always outside
+               * talk mode. In talk mode, hearing nothing or a goodbye ends the conversation instead. Main thread.
+               */
+              fun heard(context: Context, text: String?): Boolean {
+                  if (!active) return true
+                  if (text.isNullOrBlank()) {
+                      end()
+                      return false
+                  }
+                  if (isGoodbye(text)) {
+                      end()
+                      ReadAloud.speak(context, "Okay.")
+                      return false
+                  }
+                  return true
+              }
+
+              internal fun isGoodbye(text: String): Boolean {
+                  val said = text.lowercase().replace('’', '\'').filter { it.isLetter() || it == ' ' || it == '\'' }.trim().replace(Regex(" +"), " ")
+                  return said in GOODBYES
+              }
+
+              /** Ends the conversation. Safe from any thread, and when none is running. */
+              fun end() {
+                  active = false
+                  main.post {
+                      turn++
+                      conversation = null
+                      main.removeCallbacksAndMessages(null)
+                  }
+              }
+
+              /** The per-message context for the model, with the spoken-reply note added while talking. */
+              fun note(note: String?): String? = if (!active) note else listOfNotNull(note, SPOKEN_NOTE).joinToString("\n\n")
+
+              /**
+               * A run started from the assistant has ended, and its answer (if [answered]) was handed to read-aloud.
+               * While talking: wait for the reading to finish, then listen again in [id]. Any thread.
+               */
+              fun afterRun(context: Context, id: Long?, answered: Boolean, cancelled: Boolean) {
+                  if (!active) return
+                  if (cancelled) {
+                      end()
+                      return
+                  }
+                  val app = context.applicationContext
+                  main.post {
+                      if (!active) return@post
+                      if (!answered) ReadAloud.speak(app, "Sorry, I could not finish that.")
+                      conversation = id ?: conversation
+                      val mine = ++turn
+                      main.removeCallbacksAndMessages(null)
+                      waitForSpeech(mine, SystemClock.elapsedRealtime(), begun = false)
+                  }
+              }
+
+              private fun waitForSpeech(mine: Int, since: Long, begun: Boolean) {
+                  if (mine != turn || !active) return
+                  val speaking = ReadAloud.speaking.value
+                  val now = SystemClock.elapsedRealtime()
+                  when {
+                      speaking -> main.postDelayed({ waitForSpeech(mine, since, begun = true) }, POLL_MS)
+                      !begun && now - since < SPEECH_START_MS -> main.postDelayed({ waitForSpeech(mine, since, begun = false) }, POLL_MS)
+                      else -> main.postDelayed({ waitForRun(mine, SystemClock.elapsedRealtime()) }, AFTER_SPEECH_MS)
+                  }
+              }
+
+              private fun waitForRun(mine: Int, since: Long) {
+                  if (mine != turn || !active) return
+                  if (AppGraph.runner.running.value) {
+                      if (SystemClock.elapsedRealtime() - since > RUN_END_MS) {
+                          Log.w(TAG, "the run did not let go; the conversation ends")
+                          end()
+                      } else {
+                          main.postDelayed({ waitForRun(mine, since) }, POLL_MS)
+                      }
+                      return
+                  }
+                  // The wake word listener lets go of the microphone before the voice input opens it.
+                  WakeWord.hold(WakeWord.AFTER_WAKE_MS)
+                  val args = Bundle().apply {
+                      putBoolean(WakeWord.EXTRA_WAKE, true)
+                      putBoolean(EXTRA_NEXT_TURN, true)
+                  }
+                  main.postDelayed({
+                      if (mine != turn || !active) return@postDelayed
+                      if (!PhoneUseVoiceService.show(args)) {
+                          Log.w(TAG, "could not listen again; the conversation ends")
+                          end()
+                      }
+                  }, POLL_MS)
+              }
+          }
+          '''
+
+          SPEEDLOG = r'''package com.phoneuse.wake
+
+          /**
+           * Where the time of the last task went, step by step, for the "Hey Thonix" screen. The app already measures
+           * every step; this only keeps the latest task's measurements in memory so they can be read on the phone.
+           */
+          object SpeedLog {
+              private const val MOST_STEPS = 40
+
+              private val lines = ArrayList<String>()
+              private var lastStep = 0
+              private var lastModelMs = 0L
+              private var lastActMs = 0L
+              private var thinkingMs = 0L
+              private var actingMs = 0L
+
+              /**
+               * One finished step: [modelMs] waiting for the model's decision, [actMs] doing it on the phone and reading
+               * the screen afterwards, [detail] the app's own one-line breakdown.
+               */
+              @Synchronized
+              fun step(step: Int, modelMs: Long, actMs: Long, detail: String) {
+                  if (step < lastStep) {
+                      // Step numbers start again with every task.
+                      lines.clear()
+                      thinkingMs = 0
+                      actingMs = 0
+                  } else if (step == lastStep && lines.isNotEmpty()) {
+                      // The same step reported again, or a new one-step task after a one-step task: either way it replaces.
+                      lines.removeAt(lines.lastIndex)
+                      thinkingMs -= lastModelMs
+                      actingMs -= lastActMs
+                  }
+                  lastStep = step
+                  lastModelMs = modelMs
+                  lastActMs = actMs
+                  thinkingMs += modelMs
+                  actingMs += actMs
+                  if (lines.size < MOST_STEPS) lines += detail
+              }
+
+              /** The last task as text, or null before any task has run since the app started. */
+              @Synchronized
+              fun report(): String? {
+                  if (lines.isEmpty()) return null
+                  return "Steps: $lastStep\n" +
+                      "Waiting for the brain: ${seconds(thinkingMs)} s\n" +
+                      "Working on the phone: ${seconds(actingMs)} s\n\n" +
+                      lines.joinToString("\n\n")
+              }
+
+              private fun seconds(ms: Long): String = ((ms + 50) / 100 / 10.0).toString()
           }
           '''
 
@@ -1454,8 +1719,15 @@ jobs:
                   "        super.onShow(args, showFlags)\n        owner.resume()\n"
                   "        com.phoneuse.wake.WakeWord.ensureRunning(context)\n"
                   "        if (args?.getBoolean(com.phoneuse.wake.WakeWord.EXTRA_WAKE) == true) {\n"
-                  "            // Once this call has returned the sheet is up, so hiding it for the voice screen takes effect.\n"
-                  "            android.os.Handler(android.os.Looper.getMainLooper()).post { startVoice(null) }\n"
+                  "            val later = android.os.Handler(android.os.Looper.getMainLooper())\n"
+                  "            if (AppGraph.runner.running.value) {\n"
+                  "                // Called while a task is still being done: the sheet would only sit on top of it.\n"
+                  "                later.post { hide() }\n"
+                  "            } else {\n"
+                  "                val conversation = com.phoneuse.wake.TalkMode.opened(context, args)\n"
+                  "                // Once this call has returned the sheet is up, so hiding it for the voice screen takes effect.\n"
+                  "                later.post { startVoice(conversation) }\n"
+                  "            }\n"
                   "        }\n",
               ),
               (  # The listener lets go of the microphone whenever the app's own voice input is active.
@@ -1463,6 +1735,52 @@ jobs:
                   "        _state.value = _state.value.reduce(event)\n",
                   "        _state.value = _state.value.reduce(event)\n"
                   "        com.phoneuse.wake.WakeWord.voiceInput(_state.value.active)\n",
+              ),
+              (  # Talk mode: hearing nothing or a goodbye ends the conversation instead of sending a request.
+                  SRC / "assist/AssistVoiceActivity.kt",
+                  "        } else if (!text.isNullOrBlank()) {\n"
+                  "            val result = AssistSession.sender.submit(text, conversation) {}\n",
+                  "        } else if (com.phoneuse.wake.TalkMode.heard(applicationContext, text) && !text.isNullOrBlank()) {\n"
+                  "            val result = AssistSession.sender.submit(text, conversation) {}\n"
+                  "            // A turn that could not be sent ends a spoken conversation; the reason is shown below.\n"
+                  "            if (result !is SubmitResult.Sent) com.phoneuse.wake.TalkMode.end()\n",
+              ),
+              (  # Talk mode: the voice screen closing without words (cancelled, an error, Home) ends the conversation.
+                  SRC / "assist/AssistVoiceActivity.kt",
+                  "        if (done) return\n        done = true\n        bridgeId?.let(VoiceBridge::interrupt)\n",
+                  "        if (done) return\n        done = true\n"
+                  "        if (bridgeId == null) com.phoneuse.wake.TalkMode.end()\n"
+                  "        bridgeId?.let(VoiceBridge::interrupt)\n",
+              ),
+              (  # The app's own per-step timings, kept so the "Hey Thonix" screen can show where a task's time went.
+                  SRC / "app/AgentRunner.kt",
+                  '                onTimings = { Log.i(TAG, "timing ${it.format()}") },\n',
+                  "                onTimings = {\n"
+                  '                    Log.i(TAG, "timing ${it.format()}")\n'
+                  "                    com.phoneuse.wake.SpeedLog.step(it.step, it.modelMs, it.toolMs, it.format())\n"
+                  "                },\n",
+              ),
+              (  # Talk mode: the model is told its reply will be heard, in the per-message note (the cached instructions stay as they are).
+                  SRC / "app/AgentRunner.kt",
+                  "attached = attachments.isNotEmpty(), note = memoryNote)",
+                  "attached = attachments.isNotEmpty(), note = if (source == Source.ASSIST) com.phoneuse.wake.TalkMode.note(memoryNote) else memoryNote)",
+              ),
+              (  # Talk mode: the answer is spoken at once, not after the result has sat on screen for two seconds.
+                  SRC / "app/AgentRunner.kt",
+                  "        val last = e.overlay.release(if (e.cancelled || shouldReturn) 0 else RESULT_LINGER_MS, runJob)\n",
+                  "        val talking = e.source == Source.ASSIST && com.phoneuse.wake.TalkMode.active\n"
+                  "        val last = e.overlay.release(if (e.cancelled || shouldReturn || talking) 0 else RESULT_LINGER_MS, runJob)\n",
+              ),
+              (  # Talk mode: the answer is read aloud whatever the "Read answers aloud" switch says.
+                  SRC / "app/AgentRunner.kt",
+                  "                if (settings.readAloud.first()) ReadAloud.speak(context, answer, settings.voiceLanguage.first().tag)\n",
+                  "                if (talking || settings.readAloud.first()) ReadAloud.speak(context, answer, settings.voiceLanguage.first().tag)\n",
+              ),
+              (  # Talk mode: once the answer has been read, listen again.
+                  SRC / "app/AgentRunner.kt",
+                  "        var returned = false\n        if (id != null && shouldReturn) {\n",
+                  "        if (talking) com.phoneuse.wake.TalkMode.afterRun(context, id, answered = id != null && answer != null, cancelled = e.cancelled)\n"
+                  "        var returned = false\n        if (id != null && shouldReturn) {\n",
               ),
           ]
 
@@ -1483,6 +1801,8 @@ jobs:
               (wake / "WakeWordService.kt").write_text(WAKEWORDSERVICE, encoding="utf-8")
               (wake / "WakeStatusActivity.kt").write_text(WAKESTATUSACTIVITY, encoding="utf-8")
               (wake / "WakeTileService.kt").write_text(WAKETILESERVICE, encoding="utf-8")
+              (wake / "TalkMode.kt").write_text(TALKMODE, encoding="utf-8")
+              (wake / "SpeedLog.kt").write_text(SPEEDLOG, encoding="utf-8")
               quoted = lambda column: ", ".join(f'"{level[column]}"' for level in LEVELS)
               (wake / "WakeLevels.kt").write_text(
                   "package com.phoneuse.wake\n\n"
@@ -1506,7 +1826,7 @@ jobs:
                       stop(f"The listener could not be wired into {file} (expected 1 place, found {found}). The app's code has changed; the listener needs updating.")
                   file.write_text(text.replace(old, new), encoding="utf-8")
 
-              print(f"Wake word listener added: 6 files written, {len(PATCHES)} places wired, {len(LEVELS)} sensitivity settings.")
+              print(f"Wake word and talk mode added: 8 files written, {len(PATCHES)} places wired, {len(LEVELS)} sensitivity settings.")
 
 
           if __name__ == "__main__":
